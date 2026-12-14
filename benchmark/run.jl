@@ -14,7 +14,7 @@ if !isempty(ARGS)
 end
 using GeoJSON, BenchmarkTools, DataFrames, Statistics, Printf, Tables
 const datadir = get(ENV, "GEOJSON_BENCH_DATA", joinpath(tempdir(), "geojson-benchdata"))
-isfile(joinpath(datadir, "bigpoly.json")) || include("gen_data.jl")
+isfile(joinpath(datadir, "bigpoly_dec15.json")) || include("gen_data.jl")
 function measure(label, f)
     f()
     trial = @benchmark $f() samples=15 evals=1 seconds=60
@@ -25,7 +25,8 @@ end
 println("Julia $VERSION, GeoJSON $(pkgversion(GeoJSON))")
 println("| Case | Minimum ms | Median ms | Bytes | Allocations |")
 println("|:-----|-----------:|----------:|------:|------------:|")
-for name in ("points10k", "polys2k_50", "bigpoly", "wide2k_100"), T in (Float32, Float64)
+for name in ("points10k", "polys2k_50", "bigpoly", "wide2k_100", "bigpoly_full", "bigpoly_dec15"),
+        T in (Float32, Float64)
     s = read(joinpath(datadir, name * ".json"), String)
     x = GeoJSON.read(s; numbertype=T)
     measure("$name $T read", () -> GeoJSON.read(s; numbertype=T))
