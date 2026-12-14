@@ -68,6 +68,38 @@ Base.@propagate_inbounds Base.getindex(c::CountedBytes, i::Int) = (c.reads[] += 
     # The table of that division holds 10^0 to 10^16, each one exact in Float64.
     @test length(GeoJSON.EXACT_POWERS_OF_TEN) == 17
     @test all(d -> GeoJSON.EXACT_POWERS_OF_TEN[d + 1] == big(10)^d, 0:16)
+    # With Parsers' kernel, so does it for a token of at most 19 digits.
+    if GeoJSON.FLOAT_KERNEL_AVAILABLE
+        for T in (Float32, Float64), token in ("99.92146921713491", "-73.98765432109876123",
+                "9007199254740993", "16777217", "4503599627370497.5", "1.234567890123456789")
+            counted = CountedBytes(token * ",")
+            GeoJSON.scancoordinates(T, counted, 1, length(counted), 0, 512)
+            @test counted.reads[] == ncodeunits(token) + 1
+        end
+    end
+    # Parsers has this kernel from 2.8.11 on. This fails when a later Parsers drops
+    # or changes it: long coordinates would otherwise go back to two passes unseen.
+    @test GeoJSON.FLOAT_KERNEL_AVAILABLE == (pkgversion(GeoJSON.Parsers) >= v"2.8.11")
+    # The guard refuses these altered kernels.
+    if GeoJSON.FLOAT_KERNEL_AVAILABLE
+        kernel = GeoJSON.Parsers._eisel_lemire
+        @test !GeoJSON.floatkernelworks((T, m, q) -> kernel(T, m, q) + 1)
+        @test !GeoJSON.floatkernelworks((T, m, q) -> kernel(Float64, m, q))
+        @test !GeoJSON.floatkernelworks((T, m, q) -> reinterpret(Float64, kernel(Float64, m, q)))
+        @test !GeoJSON.floatkernelworks((T, m, q) -> error("changed"))
+        # a kernel that rounds a Float32 through Float64
+        @test !GeoJSON.floatkernelworks((T, m, q) -> T === Float32 ?
+            Int64(reinterpret(UInt32, Float32(reinterpret(Float64, kernel(Float64, m, q))))) : kernel(T, m, q))
+        # a kernel that is wrong on one probe only
+        for (S, mantissa, exponent) in ((Float64, 7398765432109876123, -17),
+                (Float64, 1234567890123456789, -18), (Float64, 9999999999999999999, 0),
+                (Float64, 9007199254740993, 0), (Float64, 45035996273704975, -1),
+                (Float32, 7398765432109876123, -17), (Float32, 16777217, 0),
+                (Float32, 8000000476837159, -15))
+            @test !GeoJSON.floatkernelworks((T, m, q) ->
+                kernel(T, m, q) + ((T, m, q) == (S, mantissa, exponent)))
+        end
+    end
     for bad in ("01", "1.", ".5", "+1", "1e", "1e+", "--1", "true", "null", "\"1\"", "NaN", "Inf", "-NaN")
         s = """{"type":"Point","coordinates":[$bad,0]}"""
         @test_throws ArgumentError JSON.parse(s, GeoJSON.Point{2,Float64})

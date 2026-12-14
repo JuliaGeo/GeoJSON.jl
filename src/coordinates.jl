@@ -234,9 +234,39 @@ end
 # of the two is nearest. The Float64 of 8.000000476837159 is halfway between
 # 8.0f0 and 8.000001f0 and would round to 8.0f0, but the decimal lies above that
 # halfway point, nearer to 8.000001f0.
-# Every other token goes to Parsers, which converts its text to T:
-# 8.000000476837159 as a Float32, 99.92146921713491 (digits above 2^53), 1.5e3
-# (an exponent). (Parsers before 2.8.11 does not always round correctly.)
+# A token without exponent that the division does not convert, of at most 19
+# digits that are not all zero, still has its digits exact in 64 bits: Parsers'
+# Eisel-Lemire kernel rounds them to T without a second scan of the text. This
+# is how 8.000000476837159 is read as a Float32, and 99.92146921713491 (digits
+# above 2^53) in both types. The kernel returns the bit pattern of the result,
+# or a negative code. A token that gets a negative code, like every other token
+# the division does not convert, goes to Parsers, which converts its text to T:
+# 1.5e3 (an exponent), 99999999999999999999 (20 digits). (Parsers before 2.8.11
+# has no such kernel, and does not always round correctly.)
+# The kernel is internal to Parsers. The probes below run when this package is
+# precompiled: a kernel that is absent, or that no longer returns these bit
+# patterns, is not used, and Parsers converts these tokens from their text.
+function floatkernelworks(kernel)
+    try
+        # Float64: 19 digits, 18 decimals (the scanner sends no more), more than
+        # 2^63, and two exact ties.
+        kernel(Float64, UInt64(7398765432109876123), -17) === reinterpret(Int64, 73.98765432109876123) &&
+            kernel(Float64, UInt64(1234567890123456789), -18) === reinterpret(Int64, 1.234567890123456789) &&
+            kernel(Float64, UInt64(9999999999999999999), 0) === reinterpret(Int64, 1.0e19) &&
+            kernel(Float64, UInt64(9007199254740993), 0) === reinterpret(Int64, 9007199254740992.0) &&
+            kernel(Float64, UInt64(45035996273704975), -1) === reinterpret(Int64, 4503599627370498.0) &&
+            # Float32: 19 digits, an exact tie, and 8.000000476837159, which a
+            # detour through Float64 would round to 8.0.
+            kernel(Float32, UInt64(7398765432109876123), -17) === Int64(reinterpret(UInt32, 73.98765432109876123f0)) &&
+            kernel(Float32, UInt64(16777217), 0) === Int64(reinterpret(UInt32, 16777216f0)) &&
+            kernel(Float32, UInt64(8000000476837159), -15) === Int64(0x41000001)
+    catch
+        false
+    end
+end
+const FLOAT_KERNEL_AVAILABLE = isdefined(Parsers, :_eisel_lemire) && floatkernelworks(Parsers._eisel_lemire)
+@inline floatfrombits(::Type{Float64}, bits::Int64) = reinterpret(Float64, bits % UInt64)
+@inline floatfrombits(::Type{Float32}, bits::Int64) = reinterpret(Float32, bits % UInt32)
 const EXACT_POWERS_OF_TEN = (1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
     1e12, 1e13, 1e14, 1e15, 1e16) # a token of 18 bytes has at most 16 decimals
 @inline function scancoordinates(::Type{T}, bytes, pos, len, depth, maxdepth) where {T<:Union{Float32,Float64}}
@@ -299,6 +329,12 @@ const EXACT_POWERS_OF_TEN = (1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1
         if (reinterpret(UInt64, value) & 0x000000001fffffff) != 0x0000000010000000
             narrow = Float32(value)
             return (signed ? -narrow : narrow), pos
+        end
+    end
+    @static if FLOAT_KERNEL_AVAILABLE
+        if pos - first - negative - point <= 19 && mantissa != 0
+            bits = Parsers._eisel_lemire(T, mantissa, -decimals)
+            bits >= 0 && return (negative ? -floatfrombits(T, bits) : floatfrombits(T, bits)), pos
         end
     end
     coordinatefloat(T, bytes, first, pos - 1), pos
