@@ -6,6 +6,15 @@ publicread(s, T=Float64, D=2; kw...) = publicread(s, GeoJSON.Point{D,T}; kw...)
 publicread(s, ::Type{G}; kw...) where {G<:GeoJSON.GeoJSONT} = JSON.parse(s, G;
     dicttype=Dict{String,Any}, style=GeoJSON.PublicCoordinateStyle(), kw...)
 
+# A byte vector that counts its reads, to check that the scanner reads a token once.
+struct CountedBytes <: AbstractVector{UInt8}
+    bytes::Vector{UInt8}
+    reads::Base.RefValue{Int}
+end
+CountedBytes(text::AbstractString) = CountedBytes(Vector{UInt8}(text), Ref(0))
+Base.size(c::CountedBytes) = size(c.bytes)
+Base.@propagate_inbounds Base.getindex(c::CountedBytes, i::Int) = (c.reads[] += 1; c.bytes[i])
+
 @testset "Coordinate fast paths and fallback" begin
     rng = MersenneTwister(34)
     # Random positions need one representative geometry, not the full
@@ -29,6 +38,67 @@ publicread(s, ::Type{G}; kw...) where {G<:GeoJSON.GeoJSONT} = JSON.parse(s, G;
         bytes = codeunits("[$token,0]")
         @test isequal(GeoJSON.scancoordinates(NTuple{2,T}, bytes, 1, length(bytes), 0, 512)[1], b.coordinates)
         @test isequal(GeoJSON.bbox(a), GeoJSON.bbox(b))
+    end
+    # One token per conversion path of the scanner: the division, each power of
+    # ten of its table and one decimal more, digits past 2^53, 20 digits or more,
+    # an exponent. The expected value is the decimal rounded once to T.
+    exact = ["1.5", "-73.987654", "0.1", "16777217", "99.92146921713491", "17.362962158255345",
+        "1.2345678901234567", "-73.98765432109876123", "4.000000000000000444", "9007199254740993",
+        "99999999999999999999", "18446744073709551617", "0.12345678901234567891",
+        "-0.000000000000000000", "1.5e3", "-2.5E-3", "1e22", "1e-5", "-1.7976931348623157e308"]
+    # With 17 decimals the token has 19 bytes: the division, whose table stops at
+    # 10^16, must not take it.
+    append!(exact, [d == 0 ? "3" : "0." * "0"^(d - 1) * "3" for d in 0:17])
+    # Parsers before 2.8.11 does not round these correctly: three Float32 values
+    # next to a halfway point, and a Float64 tie with a decimal.
+    pkgversion(GeoJSON.Parsers) >= v"2.8.11" && append!(exact,
+        ["8.000000476837159", "8.000001430511474", "-8.000000476837159", "4503599627370497.5"])
+    for T in (Float32, Float64), token in exact
+        expected = setprecision(() -> T(parse(BigFloat, token)), BigFloat, 512)
+        s = """{"type":"Point","coordinates":[$token,0]}"""
+        @test JSON.parse(s, GeoJSON.Point{2,T}).coordinates[1] === expected
+        @test publicread(s, T).coordinates[1] === expected
+    end
+    # The scanner reads each byte of a short token once, plus the byte that ends it.
+    for T in (Float32, Float64), token in ("1.5", "-73.987654", "179.999999", "0.0000000000000003")
+        counted = CountedBytes(token * ",")
+        GeoJSON.scancoordinates(T, counted, 1, length(counted), 0, 512)
+        @test counted.reads[] == ncodeunits(token) + 1
+    end
+    # The table of that division holds 10^0 to 10^16, each one exact in Float64.
+    @test length(GeoJSON.EXACT_POWERS_OF_TEN) == 17
+    @test all(d -> GeoJSON.EXACT_POWERS_OF_TEN[d + 1] == big(10)^d, 0:16)
+    # With Parsers' kernel, so does it for a token of at most 19 digits.
+    if GeoJSON.FLOAT_KERNEL_AVAILABLE
+        for T in (Float32, Float64), token in ("99.92146921713491", "-73.98765432109876123",
+                "9007199254740993", "16777217", "4503599627370497.5", "1.234567890123456789")
+            counted = CountedBytes(token * ",")
+            GeoJSON.scancoordinates(T, counted, 1, length(counted), 0, 512)
+            @test counted.reads[] == ncodeunits(token) + 1
+        end
+    end
+    # Parsers has this kernel from 2.8.11 on. This fails when a later Parsers drops
+    # or changes it: long coordinates would otherwise go back to two passes unseen.
+    @test GeoJSON.FLOAT_KERNEL_AVAILABLE == (pkgversion(GeoJSON.Parsers) >= v"2.8.11")
+    # The guard refuses these altered kernels.
+    if GeoJSON.FLOAT_KERNEL_AVAILABLE
+        kernel = GeoJSON.Parsers._eisel_lemire
+        @test !GeoJSON.floatkernelworks((T, m, q) -> kernel(T, m, q) + 1)
+        @test !GeoJSON.floatkernelworks((T, m, q) -> kernel(Float64, m, q))
+        @test !GeoJSON.floatkernelworks((T, m, q) -> reinterpret(Float64, kernel(Float64, m, q)))
+        @test !GeoJSON.floatkernelworks((T, m, q) -> error("changed"))
+        # a kernel that rounds a Float32 through Float64
+        @test !GeoJSON.floatkernelworks((T, m, q) -> T === Float32 ?
+            Int64(reinterpret(UInt32, Float32(reinterpret(Float64, kernel(Float64, m, q))))) : kernel(T, m, q))
+        # a kernel that is wrong on one probe only
+        for (S, mantissa, exponent) in ((Float64, 7398765432109876123, -17),
+                (Float64, 1234567890123456789, -18), (Float64, 9999999999999999999, 0),
+                (Float64, 9007199254740993, 0), (Float64, 45035996273704975, -1),
+                (Float32, 7398765432109876123, -17), (Float32, 16777217, 0),
+                (Float32, 8000000476837159, -15))
+            @test !GeoJSON.floatkernelworks((T, m, q) ->
+                kernel(T, m, q) + ((T, m, q) == (S, mantissa, exponent)))
+        end
     end
     for bad in ("01", "1.", ".5", "+1", "1e", "1e+", "--1", "true", "null", "\"1\"", "NaN", "Inf", "-NaN")
         s = """{"type":"Point","coordinates":[$bad,0]}"""

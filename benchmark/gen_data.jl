@@ -1,7 +1,9 @@
-using Random
+using Printf, Random
 Random.seed!(1)
 dir = get(ENV, "GEOJSON_BENCH_DATA", joinpath(tempdir(), "geojson-benchdata")); mkpath(dir)
 r() = round(rand()*360-180, digits=6)
+full() = rand()*360-180 # unrounded: up to 17 significant digits
+dec15() = rstrip(rstrip(@sprintf("%.15f", rand()*360-180), '0'), '.') # up to 15 decimals, GDAL's default
 function points(n)
     io = IOBuffer(); print(io, """{"type":"FeatureCollection","features":[""")
     for i in 1:n
@@ -10,11 +12,11 @@ function points(n)
     end
     print(io, "]}"); String(take!(io))
 end
-function polys(n, k)
+function polys(n, k, coord=r)
     io = IOBuffer(); print(io, """{"type":"FeatureCollection","features":[""")
     for i in 1:n
         i > 1 && print(io, ",")
-        ring = join(["[$(r()),$(r())]" for _ in 1:k], ",")
+        ring = join(["[$(coord()),$(coord())]" for _ in 1:k], ",")
         g = isodd(i) ? """{"type":"Polygon","coordinates":[[$ring]]}""" : """{"type":"MultiPolygon","coordinates":[[[$ring]],[[$ring]]]}"""
         print(io, """{"type":"Feature","geometry":$g,"properties":{"name":"f$i","nested":{"a":[1,2,{"b":"c"}],"d":null},"v":$(rand())}}""")
     end
@@ -33,4 +35,7 @@ write(joinpath(dir, "points10k.json"), points(10_000))
 write(joinpath(dir, "polys2k_50.json"), polys(2_000, 50))
 write(joinpath(dir, "bigpoly.json"), polys(2, 200_000))
 write(joinpath(dir, "wide2k_100.json"), wideprops(2_000, 100))
+# Written last, so that the four files above keep their bytes.
+write(joinpath(dir, "bigpoly_full.json"), polys(2, 200_000, full))
+write(joinpath(dir, "bigpoly_dec15.json"), polys(2, 200_000, dec15))
 foreach(f -> println(f, " ", filesize(joinpath(dir,f)) ÷ 1000, " kB"), readdir(dir))
